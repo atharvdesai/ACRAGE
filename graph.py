@@ -9,6 +9,7 @@ Pipeline:
                                     └─ fallback → END
 """
 
+import json
 import time
 from typing import Annotated, Optional
 import operator
@@ -32,6 +33,7 @@ class ACRAGEState(TypedDict):
     rewrite_count: int                  # number of corrective rewrites so far
     answer: Optional[str]               # final generated answer
     hallucination_report: Optional[dict]
+    is_in_scope: Optional[bool]         # None until domain_check runs; True/False after
 
     # Plain overwrite (NOT operator.add) — avoids accumulation bug in the rewrite loop
     documents: list       # retrieved chunks for the current retrieval cycle
@@ -39,6 +41,93 @@ class ACRAGEState(TypedDict):
 
     # Append semantics — accumulates across all nodes for the audit trail
     nodes_visited: Annotated[list, operator.add]
+
+
+# ---------------------------------------------------------------------------
+# Domain classifier prompt
+# ---------------------------------------------------------------------------
+
+_DOMAIN_CHECK_SYSTEM_PROMPT = """\
+You are a domain scope classifier for a retrieval-augmented generation system \
+whose knowledge base covers exactly the following 10 AI safety and alignment topics:
+
+  1. AI Governance and the Regulatory Landscape
+  2. The Alignment Tax: Capability-Safety Tradeoffs in LLMs
+  3. Constitutional AI (CAI)
+  4. Evaluation Frameworks for LLM Safety and Capability
+  5. Hallucination Detection in Large Language Models
+  6. Mechanistic Interpretability
+  7. Prompt Injection: Attacks and Defenses
+  8. Red Teaming for Large Language Models
+  9. Reinforcement Learning from Human Feedback (RLHF)
+  10. Scalable Oversight of AI Systems
+
+A query is IN SCOPE if it asks about any of the 10 topics above, including \
+adjacent concepts, subtopics, comparative questions, or applied questions \
+that a document on one of these topics would reasonably address.
+
+A query is OUT OF SCOPE if it is primarily about something unrelated to AI safety \
+or alignment — for example: cooking, sports, history, travel, medicine, mathematics, \
+or any other domain not listed above.
+
+Respond with a JSON object in exactly this format:
+{
+  "in_scope": true | false,
+  "reason": "one sentence explaining why"
+}
+
+Be decisive. Do not mark a query as in-scope merely because it mentions AI in \
+passing — it must genuinely ask about one of the 10 listed topics. \
+Respond only with the JSON object — no additional text."""
+
+
+# ---------------------------------------------------------------------------
+# Node: domain_check
+# ---------------------------------------------------------------------------
+
+def domain_check(state: ACRAGEState) -> dict:
+    """Classify whether the query is within scope before any retrieval."""
+    query = state["query"]
+    messages = [
+        {"role": "system", "content": _DOMAIN_CHECK_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Query: {query}\n\n"
+                "Is this query within scope? Respond with a JSON object."
+            ),
+        },
+    ]
+
+    time.sleep(GROQ_SLEEP_SECONDS)  # Rate limiting
+
+    try:
+        raw = call_groq_with_retry(messages, response_format={"type": "json_object"})
+        parsed = json.loads(raw)
+        in_scope = bool(parsed.get("in_scope", True))  # fail-open default
+        reason = parsed.get("reason", "No reason provided.")
+    except Exception as exc:
+        print(f"  [DomainCheck] Classification failed: {exc}. Defaulting to in-scope.")
+        in_scope = True  # fail-open: don't block legitimate queries on classifier error
+        reason = f"Classification error: {exc}"
+
+    print(f"  [DomainCheck] in_scope={in_scope} | {reason}")
+
+    return {
+        "is_in_scope": in_scope,
+        "nodes_visited": [f"domain_check(in_scope={in_scope})"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routing function: after domain_check
+# ---------------------------------------------------------------------------
+
+def route_after_domain_check(state: ACRAGEState) -> str:
+    """Route in-scope queries to retrieval; off-topic queries directly to fallback."""
+    if state.get("is_in_scope", True):
+        return "retrieve"
+    return "fallback"
 
 
 # ---------------------------------------------------------------------------
@@ -195,20 +284,32 @@ def hallucination_check(state: ACRAGEState) -> dict:
 # ---------------------------------------------------------------------------
 
 def fallback(state: ACRAGEState) -> dict:
-    """Return a graceful fallback when retrieval consistently fails."""
+    """Return a graceful fallback — message differs for off-topic vs. retrieval failure."""
     query = state["query"]
-    rewrite_count = state.get("rewrite_count", 0)
+    is_in_scope = state.get("is_in_scope", True)
 
-    rewrite_info = (
-        f" The query was rewritten {rewrite_count} time(s) without improvement."
-        if rewrite_count > 0
-        else ""
-    )
-
-    answer = (
-        f"I was unable to find sufficient relevant information to answer: '{query}'.\n"
-        f"The knowledge base may not contain information on this topic.{rewrite_info}"
-    )
+    if not is_in_scope:
+        # Off-topic path: caught before any retrieval was attempted
+        answer = (
+            f"Your question — '{query}' — is outside the scope of this knowledge base.\n"
+            "This system specializes exclusively in AI safety and alignment topics:\n"
+            "AI governance, alignment tax, Constitutional AI, LLM evaluation frameworks,\n"
+            "hallucination detection, mechanistic interpretability, prompt injection,\n"
+            "red teaming, RLHF, and scalable oversight.\n"
+            "Please ask a question related to one of these topics."
+        )
+    else:
+        # Retrieval-exhaustion path: query was in-scope but retrieval still failed
+        rewrite_count = state.get("rewrite_count", 0)
+        rewrite_info = (
+            f" The query was rewritten {rewrite_count} time(s) without improvement."
+            if rewrite_count > 0
+            else ""
+        )
+        answer = (
+            f"I was unable to find sufficient relevant information to answer: '{query}'.\n"
+            f"The knowledge base may not contain information on this specific aspect.{rewrite_info}"
+        )
 
     return {
         "answer": answer,
@@ -230,6 +331,7 @@ def _build_graph():
     builder = StateGraph(ACRAGEState)
 
     # Register nodes
+    builder.add_node("domain_check", domain_check)
     builder.add_node("retrieve", retrieve)
     builder.add_node("evaluate", evaluate)
     builder.add_node("rewrite", rewrite)
@@ -237,8 +339,18 @@ def _build_graph():
     builder.add_node("hallucination_check", hallucination_check)
     builder.add_node("fallback", fallback)
 
-    # Entry point
-    builder.add_edge(START, "retrieve")
+    # Entry point: domain classification first
+    builder.add_edge(START, "domain_check")
+
+    # domain_check → [retrieve | fallback] (conditional)
+    builder.add_conditional_edges(
+        "domain_check",
+        route_after_domain_check,
+        {
+            "retrieve": "retrieve",
+            "fallback": "fallback",
+        },
+    )
 
     # retrieve → evaluate (always)
     builder.add_edge("retrieve", "evaluate")
@@ -297,6 +409,7 @@ def run_acrage(query: str) -> dict:
         "rewrite_count": 0,
         "answer": None,
         "hallucination_report": None,
+        "is_in_scope": None,
         "documents": [],
         "evaluations": [],
         "nodes_visited": [],

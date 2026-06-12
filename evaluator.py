@@ -6,6 +6,7 @@ Also exposes the shared Groq retry helper imported by generator.py.
 
 import json
 import time
+from typing import Optional
 
 from groq import APIConnectionError, APIError, Groq, RateLimitError
 
@@ -31,7 +32,7 @@ _groq_client = Groq(api_key=GROQ_API_KEY)
 
 def call_groq_with_retry(
     messages: list[dict],
-    response_format: dict | None = None,
+    response_format: Optional[dict] = None,
     temperature: float = 0,
 ) -> str:
     """

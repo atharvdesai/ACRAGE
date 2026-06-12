@@ -8,6 +8,7 @@ import json
 import pickle
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 import faiss
 import numpy as np
@@ -29,8 +30,8 @@ from config import (
 
 _faiss_index = None
 _bm25 = None
-_metadata: list[dict] | None = None
-_embed_model: SentenceTransformer | None = None
+_metadata: Optional[list] = None
+_embed_model: Optional[SentenceTransformer] = None
 
 
 def _ensure_indices_loaded() -> None:
